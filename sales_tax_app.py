@@ -822,7 +822,6 @@ def sales_tax_workflow():
         (edited_full[date_col] >= period_start) & (edited_full[date_col] <= period_end)
     ]
 
-    w_sum, d_sum, grand_total = calc_legacy_sums({tx_file.name: df_clean[display_cols]})
     m1, m2, m3 = st.columns(3)
     m1.metric("Prior-Month Total Amount", f"${in_period['Total Amount'].sum():,.2f}")
     m2.metric("Prior-Month Taxable Amount", f"${in_period['Taxable Amount'].sum():,.2f}")
@@ -847,6 +846,9 @@ def sales_tax_workflow():
         .sort_values("Month")
     )
 
+    monthly_summary["Taxable + Tax"] = (
+        monthly_summary["Taxable Sales Before Tax (A)"] + monthly_summary["Tax Amount"]
+    )
     monthly_summary["Ratio (A / B)"] = monthly_summary.apply(
         lambda r: (r["Taxable Sales Before Tax (A)"] / r["Grand Total Sales (B)"])
         if r["Grand Total Sales (B)"] != 0
@@ -854,19 +856,23 @@ def sales_tax_workflow():
         axis=1,
     )
 
-    display_summary = monthly_summary.copy()
+    display_summary = monthly_summary[
+        [
+            "Month",
+            "Taxable Sales Before Tax (A)",
+            "Tax Amount",
+            "Taxable + Tax",
+            "Grand Total Sales (B)",
+            "Ratio (A / B)",
+        ]
+    ].copy()
     display_summary["Taxable Sales Before Tax (A)"] = display_summary["Taxable Sales Before Tax (A)"].map("${:,.2f}".format)
     display_summary["Tax Amount"] = display_summary["Tax Amount"].map("${:,.2f}".format)
+    display_summary["Taxable + Tax"] = display_summary["Taxable + Tax"].map("${:,.2f}".format)
     display_summary["Grand Total Sales (B)"] = display_summary["Grand Total Sales (B)"].map("${:,.2f}".format)
     display_summary["Ratio (A / B)"] = display_summary["Ratio (A / B)"].map("{:.2%}".format)
 
     st.dataframe(display_summary, use_container_width=True, hide_index=True)
-
-    with st.expander("Compare with Legacy Whole/Decimal Sums (All Funded Rows)"):
-        lc1, lc2, lc3 = st.columns(3)
-        lc1.metric("Whole Sum", f"{w_sum:,.2f}")
-        lc2.metric("Decimal Sum", f"{d_sum:,.2f}")
-        lc3.metric("Grand Total", f"{grand_total:,.2f}")
 
     col_l1, col_l2 = st.columns([2, 4])
     if not period_is_locked:
