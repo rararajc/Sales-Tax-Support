@@ -391,20 +391,85 @@ def build_excel_bytes(
 
 
 # --- LOGIN ---
+# --- LOGIN ---
 def login():
-    st.title("🔑 Employee Login")
-    u = st.text_input("Username")
-    p = st.text_input("Password", type="password")
+    st.markdown(
+        """
+        <style>
+            [data-testid="stForm"] {
+                border-radius: 16px;
+                padding: 2rem 2rem 1.75rem 2rem;
+                box-shadow: 0 8px 30px rgba(0, 0, 0, 0.08);
+            }
+            .login-badge {
+                display: inline-block;
+                background: #EEF2FF;
+                color: #3730A3;
+                font-size: 0.78rem;
+                font-weight: 600;
+                letter-spacing: 0.04em;
+                padding: 4px 12px;
+                border-radius: 999px;
+                margin-bottom: 0.75rem;
+            }
+            .login-title {
+                font-size: 1.9rem;
+                font-weight: 700;
+                margin: 0 0 0.25rem 0;
+                line-height: 1.2;
+            }
+            .login-subtitle {
+                color: #6B7280;
+                font-size: 0.95rem;
+                margin: 0 0 1.25rem 0;
+            }
+            .login-footer {
+                text-align: center;
+                color: #9CA3AF;
+                font-size: 0.8rem;
+                margin-top: 1rem;
+            }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    if st.button("Login"):
-        res = supabase.table("users").select("*").eq("username", u).eq("password", p).execute()
-        if res.data:
-            st.session_state.logged_in = True
-            st.session_state.username = u
-            st.session_state.role = res.data[0]["role"]
-            st.rerun()
-        else:
-            st.error("Invalid credentials")
+    _, col_center, _ = st.columns([1, 1.35, 1])
+
+    with col_center:
+        st.write("")
+        st.write("")
+        with st.form("login_form", clear_on_submit=False):
+            st.markdown(
+                """
+                <div style="text-align: center;">
+                    <div class="login-badge">ILLINOIS FORM ST-1 PORTAL</div>
+                    <h1 class="login-title">Sales Tax Log In</h1>
+                    <p class="login-subtitle">Sign in to manage monthly transactions, overrides, and filings.</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            u = st.text_input("Username", placeholder="Enter your username")
+            p = st.text_input("Password", type="password", placeholder="Enter your password")
+            st.write("")
+            submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
+
+            if submitted:
+                res = supabase.table("users").select("*").eq("username", u).eq("password", p).execute()
+                if res.data:
+                    st.session_state.logged_in = True
+                    st.session_state.username = u
+                    st.session_state.role = res.data[0]["role"]
+                    st.rerun()
+                else:
+                    st.error("Invalid username or password.")
+
+        st.markdown(
+            '<div class="login-footer">JY Sales Tax & Excel Processor</div>',
+            unsafe_allow_html=True,
+        )
 
 
 # --- ADMIN VIEW (Filing Tracker + Streamlined Monthly Records) ---
