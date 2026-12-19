@@ -303,12 +303,23 @@ def admin_view():
     res = supabase.table("logs").select("*").execute()
     if res.data:
         df = pd.DataFrame(res.data)
-        df["timestamp"] = pd.to_datetime(df["timestamp"])
-        df["Month"] = df["timestamp"].dt.to_period("M").astype(str)
+        if "timestamp" in df.columns:
+            df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+            df["Month"] = df["timestamp"].dt.to_period("M").astype(str)
+        elif "created_at" in df.columns:
+            df["created_at"] = pd.to_datetime(df["created_at"], errors="coerce")
+            df["Month"] = df["created_at"].dt.to_period("M").astype(str)
+        else:
+            df["Month"] = "Unknown"
 
-        summary = df.groupby("Month").agg(
-            {"id": "count", "total_sum": "sum"}
-        ).rename(columns={"id": "Files Processed", "total_sum": "Global Total"})
+        if "total_sum" in df.columns:
+            summary = df.groupby("Month").agg(
+                Files_Processed=("Month", "size"),
+                Global_Total=("total_sum", "sum"),
+            ).rename(columns={"Files_Processed": "Files Processed", "Global_Total": "Global Total"})
+        else:
+            summary = df.groupby("Month").size().to_frame("Files Processed")
+            st.warning(f"Column 'total_sum' not found. Available columns: {list(df.columns)}")
 
         st.table(summary)
         st.dataframe(df, use_container_width=True)
