@@ -969,6 +969,12 @@ def sales_tax_workflow():
         type="primary",
     )
 
+    st.divider()
+    st.write("Once your workbook is ready, file your Illinois Form ST-1 on MyTax Illinois:")
+    st.link_button(
+        "Open MyTax Illinois (File Sales Tax) ↗",
+        "https://mytax.illinois.gov/_/",
+    )
 
 # --- MAIN APP ---
 if not st.session_state.logged_in:
