@@ -545,7 +545,7 @@ def admin_view():
     )
     annual_totals = monthly.groupby("Year")["Total_Amount"].transform("sum")
     monthly["Pct_of_Annual"] = monthly.apply(
-        lambda r: (r["Total_Amount"] / annual_totals.loc[r.name])
+        lambda r: ((r["Total_Amount"] / annual_totals.loc[r.name]) * 100)
         if annual_totals.loc[r.name] != 0
         else 0.0,
         axis=1,
