@@ -94,24 +94,24 @@ def save_finalized_period(
     tax_rate: float,
     username: str,
 ) -> None:
-    records = []
+    deduped = {}
     for _, row in df_period.iterrows():
-        records.append(
-            {
-                "tx_key": str(row["_tx_key"]),
-                "period": period_label,
-                "tx_date": str(row[date_col]),
-                "amount": float(row[amt_col]),
-                "taxable_flag": int(row['Taxable Y"1"/N"0"']),
-                "notes": str(row["Notes (alteration / out of state / override)"] or ""),
-                "tax_rate": float(tax_rate),
-                "nontaxable_amount": float(row["Nontaxable Amount"]),
-                "taxable_amount": float(row["Taxable Amount"]),
-                "tax_amount": float(row["Tax Amount"]),
-                "total_amount": float(row["Total Amount"]),
-                "locked_by": username,
-            }
-        )
+        tx_key = str(row["_tx_key"])
+        deduped[tx_key] = {
+            "tx_key": tx_key,
+            "period": period_label,
+            "tx_date": str(row[date_col]),
+            "amount": float(row[amt_col]),
+            "taxable_flag": int(row['Taxable Y"1"/N"0"']),
+            "notes": str(row["Notes (alteration / out of state / override)"] or ""),
+            "tax_rate": float(tax_rate),
+            "nontaxable_amount": float(row["Nontaxable Amount"]),
+            "taxable_amount": float(row["Taxable Amount"]),
+            "tax_amount": float(row["Tax Amount"]),
+            "total_amount": float(row["Total Amount"]),
+            "locked_by": username,
+        }
+    records = list(deduped.values())
     if records:
         supabase.table("finalized_transactions").upsert(records, on_conflict="tx_key").execute()
 
