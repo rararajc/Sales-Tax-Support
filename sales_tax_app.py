@@ -91,6 +91,7 @@ def save_finalized_period(
     period_label: str,
     date_col: str,
     amt_col: str,
+    tax_rate: float,
     username: str,
 ) -> None:
     records = []
@@ -103,6 +104,11 @@ def save_finalized_period(
                 "amount": float(row[amt_col]),
                 "taxable_flag": int(row['Taxable Y"1"/N"0"']),
                 "notes": str(row["Notes (alteration / out of state / override)"] or ""),
+                "tax_rate": float(tax_rate),
+                "nontaxable_amount": float(row["Nontaxable Amount"]),
+                "taxable_amount": float(row["Taxable Amount"]),
+                "tax_amount": float(row["Tax Amount"]),
+                "total_amount": float(row["Total Amount"]),
                 "locked_by": username,
             }
         )
@@ -119,6 +125,21 @@ def read_uploaded_table(uploaded_file) -> pd.DataFrame:
         return pd.read_csv(uploaded_file)
     return pd.read_excel(uploaded_file)
 
+def read_oos_table(uploaded_file) -> pd.DataFrame:
+    """Reads an Out of State file and auto-detects the header row (e.g., row 4)."""
+    is_csv = uploaded_file.name.lower().endswith(".csv")
+    raw = pd.read_csv(uploaded_file, header=None) if is_csv else pd.read_excel(uploaded_file, header=None)
+
+    header_idx = 0
+    for idx in range(min(15, len(raw))):
+        vals = {str(v).strip().upper() for v in raw.iloc[idx].tolist()}
+        if any(k in vals for k in ("CARDHOLDER NAME", "CARDHOLDER", "CARD NO", "CARD NUMBER")):
+            header_idx = idx
+            break
+
+    df = raw.iloc[header_idx + 1 :].copy()
+    df.columns = [str(c).strip() for c in raw.iloc[header_idx].tolist()]
+    return df.reset_index(drop=True)
 
 def calc_legacy_sums(df_dict: dict) -> tuple[float, float, float]:
     w_sum, d_sum = 0.0, 0.0
@@ -143,7 +164,9 @@ def build_excel_bytes(
     period_label: str,
     manual_st1: dict,
     lock_sheets: bool,
+    saved_map: dict | None = None,
 ) -> bytes:
+    saved_map = saved_map or {}   # <--- Put it right here
     wb = Workbook()
     bold = Font(bold=True)
 
@@ -159,6 +182,7 @@ def build_excel_bytes(
         c
         for c in df_edited.columns
         if c not in (
+            "_tx_key",
             'Taxable Y"1"/N"0"',
             "Nontaxable Amount",
             "Taxable Amount",
@@ -206,6 +230,11 @@ def build_excel_bytes(
     total_ltr = get_column_letter(total_col)
 
     last_row = ws_clean.max_row
+    tx_keys = (
+        df_edited["_tx_key"].tolist()
+        if "_tx_key" in df_edited.columns
+        else [None] * len(df_edited)
+    )
     yn_values = df_edited['Taxable Y"1"/N"0"'].tolist()
     note_values = df_edited["Notes (alteration / out of state / override)"].tolist()
 
@@ -219,26 +248,40 @@ def build_excel_bytes(
 
         ws_clean.cell(r, yn_col, int(yn_values[r - 2]))
 
-        # Nontaxable Amount = Amount IF Taxable = 0, else 0
-        c_nontaxable = ws_clean.cell(
-            r, nontaxable_col, f"=IF({yn_ltr}{r}=0,{amt_ltr}{r},0)"
+        row_key = tx_keys[r - 2]
+        saved_row = saved_map.get(row_key) if row_key is not None else None
+        has_frozen_amounts = (
+            saved_row is not None
+            and saved_row.get("taxable_amount") is not None
+            and saved_row.get("tax_amount") is not None
+            and saved_row.get("total_amount") is not None
+            and saved_row.get("nontaxable_amount") is not None
         )
+
+        if has_frozen_amounts:
+            # LOCKED ROW: write saved static numbers
+            c_nontaxable = ws_clean.cell(r, nontaxable_col, float(saved_row["nontaxable_amount"]))
+            c_taxable = ws_clean.cell(r, taxable_col, float(saved_row["taxable_amount"]))
+            c_tax = ws_clean.cell(r, tax_col, float(saved_row["tax_amount"]))
+            c_total = ws_clean.cell(r, total_col, float(saved_row["total_amount"]))
+        else:
+            # UNLOCKED ROW: keep live Excel formulas linked to Sales Tax Rate cell
+            c_nontaxable = ws_clean.cell(
+                r, nontaxable_col, f"=IF({yn_ltr}{r}=0,{amt_ltr}{r},0)"
+            )
+            c_taxable = ws_clean.cell(
+                r, taxable_col, f"=IF({yn_ltr}{r}=1,{amt_ltr}{r}/(1+{rate_ref}),0)"
+            )
+            c_tax = ws_clean.cell(
+                r, tax_col, f"=IF({yn_ltr}{r}=1,{taxable_ltr}{r}*{rate_ref},0)"
+            )
+            c_total = ws_clean.cell(
+                r, total_col, f"={taxable_ltr}{r}+{tax_ltr}{r}"
+            )
+
         c_nontaxable.number_format = "0.00"
-
-        # Taxable Amount = Amount / (1 + Sales Tax Rate) IF Taxable = 1, else 0
-        c_taxable = ws_clean.cell(
-            r, taxable_col, f"=IF({yn_ltr}{r}=1,{amt_ltr}{r}/(1+{rate_ref}),0)"
-        )
         c_taxable.number_format = "0.00"
-
-        # Tax Amount = Taxable Amount * Sales Tax Rate IF Taxable = 1, else 0
-        c_tax = ws_clean.cell(
-            r, tax_col, f"=IF({yn_ltr}{r}=1,{taxable_ltr}{r}*{rate_ref},0)"
-        )
         c_tax.number_format = "0.00"
-
-        # Total Amount = Taxable Amount + Tax Amount
-        c_total = ws_clean.cell(r, total_col, f"={taxable_ltr}{r}+{tax_ltr}{r}")
         c_total.number_format = "0.00"
 
         ws_clean.cell(r, notes_col, str(note_values[r - 2] or ""))
@@ -364,9 +407,9 @@ def login():
             st.error("Invalid credentials")
 
 
-# --- ADMIN VIEW (matched to your Supabase 'logs' columns) ---
+# --- ADMIN VIEW (Filing Tracker + Streamlined Monthly Records) ---
 def admin_view():
-    st.header("📊 Admin Monthly Records")
+    st.header("📊 Admin Dashboard")
     res = supabase.table("logs").select("*").execute()
     if not res.data:
         st.info("No records found.")
@@ -375,34 +418,217 @@ def admin_view():
     df = pd.DataFrame(res.data)
     date_source = "date_field" if "date_field" in df.columns else "timestamp"
     df[date_source] = pd.to_datetime(df[date_source], errors="coerce")
+    df = df.dropna(subset=[date_source]).copy()
+    df["Year"] = df[date_source].dt.year
     df["Month"] = df[date_source].dt.to_period("M").astype(str)
 
-    # Ensure numeric columns are clean
+    # Clean numeric & filing columns
     df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
     df["fee"] = pd.to_numeric(df["fee"], errors="coerce").fillna(0.0)
+    if "is_filed" not in df.columns:
+        df["is_filed"] = False
+    if "date_filed" not in df.columns:
+        df["date_filed"] = None
+    df["is_filed"] = df["is_filed"].fillna(False).astype(bool)
 
-    summary = (
-        df.groupby("Month", as_index=False)
+    all_months = sorted(df["Month"].unique().tolist(), reverse=True)
+    all_years = sorted(df["Year"].unique().tolist(), reverse=True)
+
+    # =========================================================================
+    # 1. FILING TRACKER
+    # =========================================================================
+    st.subheader("🗂️ Filing Tracker")
+
+    # Build one summary row per Month for tracking
+    tracker_rows = []
+    for m in all_months:
+        m_df = df[df["Month"] == m]
+        is_filed = bool(m_df["is_filed"].any())
+        valid_dates = pd.to_datetime(m_df["date_filed"], errors="coerce").dropna()
+        date_filed = valid_dates.iloc[0].date() if not valid_dates.empty else None
+        tracker_rows.append(
+            {
+                "Month": m,
+                "Status": "Filed" if is_filed else "Not Filed",
+                "Filed": is_filed,
+                "Date Filed": date_filed,
+            }
+        )
+    tracker_df = pd.DataFrame(tracker_rows)
+
+    fc1, fc2 = st.columns(2)
+    selected_tracker_periods = fc1.multiselect(
+        "Filter Tracker by Period(s)",
+        options=all_months,
+        default=all_months,
+        key="tracker_periods",
+    )
+    selected_statuses = fc2.multiselect(
+        "Filter by Filing Status",
+        options=["Filed", "Not Filed"],
+        default=["Filed", "Not Filed"],
+        key="tracker_statuses",
+    )
+
+    filtered_tracker = tracker_df[
+        tracker_df["Month"].isin(selected_tracker_periods)
+        & tracker_df["Status"].isin(selected_statuses)
+    ][["Month", "Filed", "Date Filed"]].reset_index(drop=True)
+
+    if filtered_tracker.empty:
+        st.info("No periods match your selected tracker filters.")
+    else:
+        edited_tracker = st.data_editor(
+            filtered_tracker,
+            disabled=["Month"],
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "Month": st.column_config.TextColumn("Month (YYYY-MM)"),
+                "Filed": st.column_config.CheckboxColumn("Filed"),
+                "Date Filed": st.column_config.DateColumn("Date Filed", format="MM/DD/YYYY"),
+            },
+            key="filing_tracker_editor",
+        )
+
+        if st.button("💾 Save Filing Tracker Changes", type="primary", key="save_tracker_btn"):
+            updated_count = 0
+            for _, row in edited_tracker.iterrows():
+                m_val = row["Month"]
+                filed_val = bool(row["Filed"])
+                date_val = row["Date Filed"]
+
+                # Format date_filed cleanly (clear it if unmarked)
+                if filed_val and pd.notna(date_val):
+                    date_str = pd.to_datetime(date_val).strftime("%Y-%m-%d")
+                elif filed_val and pd.isna(date_val):
+                    date_str = date.today().strftime("%Y-%m-%d")
+                else:
+                    date_str = None
+
+                # Compare against original state so we only update changed months
+                orig_row = tracker_df[tracker_df["Month"] == m_val].iloc[0]
+                orig_date_str = (
+                    orig_row["Date Filed"].strftime("%Y-%m-%d")
+                    if pd.notna(orig_row["Date Filed"])
+                    else None
+                )
+                if filed_val != bool(orig_row["Filed"]) or date_str != orig_date_str:
+                    row_ids = df.loc[df["Month"] == m_val, "id"].tolist()
+                    if row_ids:
+                        supabase.table("logs").update(
+                            {"is_filed": filed_val, "date_filed": date_str}
+                        ).in_("id", row_ids).execute()
+                        updated_count += 1
+
+            if updated_count > 0:
+                st.success(f"Updated filing status for **{updated_count}** period(s).")
+                st.rerun()
+            else:
+                st.info("No changes detected.")
+
+    # =========================================================================
+    # 2. ADMIN MONTHLY RECORDS
+    # =========================================================================
+    st.divider()
+    st.subheader("📈 Admin Monthly Records")
+
+    # Build monthly totals and compute Monthly / Annual % using each Year's full total
+    monthly = (
+        df.groupby(["Year", "Month"], as_index=False)
         .agg(
             Transactions=("id", "count"),
             Total_Amount=("amount", "sum"),
             Total_Fees=("fee", "sum"),
-            Taxable_Count=("is_taxable", lambda s: s.astype(bool).sum()),
-            Filed_Count=("is_filed", lambda s: s.astype(bool).sum()),
         )
-        .sort_values("Month")
+        .sort_values("Month", ascending=False)
+    )
+    annual_totals = monthly.groupby("Year")["Total_Amount"].transform("sum")
+    monthly["Pct_of_Annual"] = monthly.apply(
+        lambda r: (r["Total_Amount"] / annual_totals.loc[r.name])
+        if annual_totals.loc[r.name] != 0
+        else 0.0,
+        axis=1,
+    )
+
+    # Filters for Admin Monthly Records
+    rc1, rc2 = st.columns(2)
+    sel_years = rc1.multiselect(
+        "Filter by Year(s)",
+        options=all_years,
+        default=all_years,
+        key="rec_years",
+    )
+    avail_months = monthly[monthly["Year"].isin(sel_years)]["Month"].tolist()
+    sel_months = rc2.multiselect(
+        "Filter by Month(s)",
+        options=avail_months,
+        default=avail_months,
+        key="rec_months",
+    )
+
+    filtered_monthly = monthly[
+        monthly["Year"].isin(sel_years) & monthly["Month"].isin(sel_months)
+    ].copy()
+
+    if filtered_monthly.empty:
+        st.info("No records match your selected filters.")
+        return
+
+    # Totals by Year (at the top)
+    st.markdown("**Totals by Year**")
+    yearly_summary = (
+        filtered_monthly.groupby("Year", as_index=False)
+        .agg(
+            Transactions=("Transactions", "sum"),
+            Total_Amount=("Total_Amount", "sum"),
+            Total_Fees=("Total_Fees", "sum"),
+        )
+        .sort_values("Year", ascending=False)
         .rename(
             columns={
                 "Total_Amount": "Total Amount ($)",
                 "Total_Fees": "Total Fees ($)",
-                "Taxable_Count": "Taxable Rows",
-                "Filed_Count": "Filed Rows",
             }
         )
     )
+    st.dataframe(
+        yearly_summary,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Year": st.column_config.NumberColumn("Year", format="%d"),
+            "Transactions": st.column_config.NumberColumn("Transactions", format="%d"),
+            "Total Amount ($)": st.column_config.NumberColumn("Total Amount ($)", format="$%,.2f"),
+            "Total Fees ($)": st.column_config.NumberColumn("Total Fees ($)", format="$%,.2f"),
+        },
+    )
 
-    st.table(summary)
-    st.dataframe(df, use_container_width=True)
+    # Monthly Records table (only requested fields + Month)
+    st.markdown("**Monthly Breakdown**")
+    display_monthly = filtered_monthly[
+        ["Month", "Transactions", "Total_Amount", "Total_Fees", "Pct_of_Annual"]
+    ].rename(
+        columns={
+            "Total_Amount": "Total Amount ($)",
+            "Total_Fees": "Total Fees ($)",
+            "Pct_of_Annual": "Monthly Total / Annual Total",
+        }
+    )
+    st.dataframe(
+        display_monthly,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Month": st.column_config.TextColumn("Month"),
+            "Transactions": st.column_config.NumberColumn("Transactions", format="%d"),
+            "Total Amount ($)": st.column_config.NumberColumn("Total Amount ($)", format="$%,.2f"),
+            "Total Fees ($)": st.column_config.NumberColumn("Total Fees ($)", format="$%,.2f"),
+            "Monthly Total / Annual Total": st.column_config.NumberColumn(
+                "Monthly Total / Annual Total", format="%.2f%%"
+            ),
+        },
+    )
 
 
 # --- GUIDED SALES TAX WORKFLOW ---
@@ -491,7 +717,7 @@ def sales_tax_workflow():
     # Out of State matching (with clear diagnostics)
     oos_notes = [""] * len(df_clean)
     if oos_file:
-        df_oos = read_uploaded_table(oos_file)
+        df_oos = read_oos_table(oos_file)
         oos_key_series, oos_missing = build_oos_key(df_oos)
         clean_key_series, clean_missing = build_oos_key(df_clean)
 
@@ -580,11 +806,16 @@ def sales_tax_workflow():
                 pos, "Notes (alteration / out of state / override)"
             ]
 
-    # Live calculations on all funded rows
+    # Live calculations (locked rows keep their saved tax rate & amounts)
+    row_rates = edited_full["_tx_key"].map(
+        lambda k: float(saved_map[k]["tax_rate"])
+        if k in saved_map and saved_map[k].get("tax_rate") is not None
+        else tax_rate
+    )
     is_tax = pd.to_numeric(edited_full['Taxable Y"1"/N"0"'], errors="coerce").fillna(0) == 1
     edited_full["Nontaxable Amount"] = edited_full[amt_col].where(~is_tax, 0.0)
-    edited_full["Taxable Amount"] = (edited_full[amt_col] / (1 + tax_rate)).where(is_tax, 0.0)
-    edited_full["Tax Amount"] = (edited_full["Taxable Amount"] * tax_rate).where(is_tax, 0.0)
+    edited_full["Taxable Amount"] = (edited_full[amt_col] / (1 + row_rates)).where(is_tax, 0.0)
+    edited_full["Tax Amount"] = (edited_full["Taxable Amount"] * row_rates).where(is_tax, 0.0)
     edited_full["Total Amount"] = edited_full["Taxable Amount"] + edited_full["Tax Amount"]
 
     in_period = edited_full[
@@ -640,7 +871,7 @@ def sales_tax_workflow():
     col_l1, col_l2 = st.columns([2, 4])
     if not period_is_locked:
         if col_l1.button(f"🔒 Finalize & Lock {period_label}", type="primary"):
-            save_finalized_period(in_period, period_label, date_col, amt_col, st.session_state.username)
+            save_finalized_period(in_period, period_label, date_col, amt_col, tax_rate, st.session_state.username)
             st.session_state.is_locked = True
             st.rerun()
     else:
@@ -711,10 +942,9 @@ def sales_tax_workflow():
         "l24": l24,
         "sa31": sa31,
     }
-    export_df = edited_full.drop(columns=["_tx_key"], errors="ignore")
     excel_bytes = build_excel_bytes(
         df_raw=df_raw,
-        df_edited=export_df,
+        df_edited=edited_full,
         tax_rate=tax_rate,
         discount_rate=discount_rate,
         period_start=period_start,
@@ -722,6 +952,7 @@ def sales_tax_workflow():
         period_label=period_label,
         manual_st1=manual_st1,
         lock_sheets=period_is_locked,
+        saved_map=saved_map,
     )
 
     st.download_button(
