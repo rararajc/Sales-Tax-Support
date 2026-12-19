@@ -1,202 +1,656 @@
-import streamlit as st
-import pandas as pd
-from supabase import create_client, Client
-from datetime import datetime
 import calendar
+from datetime import date
+from io import BytesIO
+import pandas as pd
+import streamlit as st
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
+from openpyxl.utils.dataframe import dataframe_to_rows
+from supabase import Client, create_client
 
-def get_last_day(month_str):
-    # month_str is like "2026-04"
-    year, month = map(int, month_str.split("-"))
-    last_day = calendar.monthrange(year, month)[1]
-    return f"{month_str}-{last_day}"
-
-# --- DB CONNECTION ---
+# --- SETUP ---
 URL = st.secrets["SUPABASE_URL"]
 KEY = st.secrets["SUPABASE_KEY"]
 supabase: Client = create_client(URL, KEY)
 
-st.set_page_config(page_title="Sales Tax Processor Pro", layout="wide")
+st.set_page_config(page_title="JY Sales Tax & Excel Sum Pro", layout="wide")
 
-# --- SIDEBAR SETTINGS ---
-st.sidebar.title("⚙️ Settings")
-tax_rate_input = st.sidebar.number_input("Sales Tax Rate (%)", value=10.25, step=0.01, format="%.2f")
-tax_rate = tax_rate_input / 100
-
-# --- LOGIN LOGIC ---
-if 'logged_in' not in st.session_state:
+# --- SESSION STATE ---
+if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
+    st.session_state.username = ""
+    st.session_state.role = ""
+if "is_locked" not in st.session_state:
+    st.session_state.is_locked = False
+if "last_file_key" not in st.session_state:
+    st.session_state.last_file_key = None
 
-if not st.session_state.logged_in:
-    st.title("🔑 User Login")
+
+# --- HELPERS ---
+def build_oos_key(df: pd.DataFrame) -> pd.Series:
+    cmap = {c.strip().upper(): c for c in df.columns}
+    name_c = cmap.get("CARDHOLDER NAME")
+    card_c = cmap.get("CARD")
+    no_c = cmap.get("CARD NO")
+    if not (name_c and card_c and no_c):
+        return pd.Series([""] * len(df), index=df.index)
+    parts = [
+        df[c]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+        .str.replace(r"\.0$", "", regex=True)
+        .str.upper()
+        for c in (name_c, card_c, no_c)
+    ]
+    return parts[0] + "|" + parts[1] + "|" + parts[2]
+
+
+def read_uploaded_table(uploaded_file) -> pd.DataFrame:
+    if uploaded_file.name.lower().endswith(".csv"):
+        return pd.read_csv(uploaded_file)
+    return pd.read_excel(uploaded_file)
+
+
+def calc_legacy_sums(df_dict: dict) -> tuple[float, float, float]:
+    w_sum, d_sum = 0.0, 0.0
+    for df in df_dict.values():
+        nums = pd.to_numeric(df.values.flatten(), errors="coerce")
+        nums = nums[~pd.isna(nums)]
+        for n in nums:
+            if n % 1 == 0:
+                w_sum += float(n)
+            else:
+                d_sum += float(n)
+    return w_sum, d_sum, w_sum + d_sum
+
+
+def build_excel_bytes(
+    df_raw: pd.DataFrame,
+    df_edited: pd.DataFrame,
+    tax_rate: float,
+    discount_rate: float,
+    period_start: date,
+    period_end: date,
+    period_label: str,
+    manual_st1: dict,
+    lock_sheets: bool,
+) -> bytes:
+    wb = Workbook()
+    bold = Font(bold=True)
+
+    # TAB 1: Raw Data (untouched)
+    ws_raw = wb.active
+    ws_raw.title = "Raw Data"
+    for row in dataframe_to_rows(df_raw, index=False, header=True):
+        ws_raw.append(row)
+
+    # TAB 2: Cleaned (funded rows only, with user edits)
+    ws_clean = wb.create_sheet(title="Cleaned")
+    base_cols = [
+        c
+        for c in df_edited.columns
+        if c not in (
+            'Taxable Y"1"/N"0"',
+            "Nontaxable Amount",
+            "Taxable Amount",
+            "Tax Amount",
+            "Total Amount",
+            "Notes (alteration / out of state / override)",
+        )
+    ]
+    clean_export = df_edited[base_cols].copy()
+    for row in dataframe_to_rows(clean_export, index=False, header=True):
+        ws_clean.append(row)
+
+    header = [cell.value for cell in ws_clean[1]]
+    cmap = {str(h).strip().upper(): i + 1 for i, h in enumerate(header) if h is not None}
+    date_idx = cmap.get("DATE")
+    amt_idx = cmap.get("AMOUNT")
+    fee_idx = cmap.get("FEE")
+
+    base_col = len(header)
+    yn_col = base_col + 1
+    nontaxable_col = base_col + 2
+    taxable_col = base_col + 3
+    tax_col = base_col + 4
+    total_col = base_col + 5
+    notes_col = base_col + 6
+    rate_col = notes_col + 2
+
+    ws_clean.cell(1, yn_col, 'Taxable Y"1"/N"0"').font = bold
+    ws_clean.cell(1, nontaxable_col, "Nontaxable Amount").font = bold
+    ws_clean.cell(1, taxable_col, "Taxable Amount").font = bold
+    ws_clean.cell(1, tax_col, "Tax Amount").font = bold
+    ws_clean.cell(1, total_col, "Total Amount").font = bold
+    ws_clean.cell(1, notes_col, "Notes (alteration / out of state / override)").font = bold
+
+    ws_clean.cell(1, rate_col, "Sales Tax Rate").font = bold
+    rate_cell = ws_clean.cell(2, rate_col, tax_rate)
+    rate_cell.number_format = "0.0%"
+    rate_ref = f"${get_column_letter(rate_col)}$2"
+
+    date_ltr = get_column_letter(date_idx) if date_idx else "A"
+    amt_ltr = get_column_letter(amt_idx)
+    yn_ltr = get_column_letter(yn_col)
+    taxable_ltr = get_column_letter(taxable_col)
+    tax_ltr = get_column_letter(tax_col)
+    total_ltr = get_column_letter(total_col)
+
+    last_row = ws_clean.max_row
+    yn_values = df_edited['Taxable Y"1"/N"0"'].tolist()
+    note_values = df_edited["Notes (alteration / out of state / override)"].tolist()
+
+    for r in range(2, last_row + 1):
+        if date_idx:
+            ws_clean.cell(r, date_idx).number_format = "MM/DD/YYYY"
+        if amt_idx:
+            ws_clean.cell(r, amt_idx).number_format = "0.00"
+        if fee_idx:
+            ws_clean.cell(r, fee_idx).number_format = "0.00"
+
+        ws_clean.cell(r, yn_col, int(yn_values[r - 2]))
+
+        # Nontaxable Amount = Amount IF Taxable = 0, else 0
+        c_nontaxable = ws_clean.cell(
+            r, nontaxable_col, f"=IF({yn_ltr}{r}=0,{amt_ltr}{r},0)"
+        )
+        c_nontaxable.number_format = "0.00"
+
+        # Taxable Amount = Amount / (1 + Sales Tax Rate) IF Taxable = 1, else 0
+        c_taxable = ws_clean.cell(
+            r, taxable_col, f"=IF({yn_ltr}{r}=1,{amt_ltr}{r}/(1+{rate_ref}),0)"
+        )
+        c_taxable.number_format = "0.00"
+
+        # Tax Amount = Taxable Amount * Sales Tax Rate IF Taxable = 1, else 0
+        c_tax = ws_clean.cell(
+            r, tax_col, f"=IF({yn_ltr}{r}=1,{taxable_ltr}{r}*{rate_ref},0)"
+        )
+        c_tax.number_format = "0.00"
+
+        # Total Amount = Taxable Amount + Tax Amount
+        c_total = ws_clean.cell(r, total_col, f"={taxable_ltr}{r}+{tax_ltr}{r}")
+        c_total.number_format = "0.00"
+
+        ws_clean.cell(r, notes_col, str(note_values[r - 2] or ""))
+
+    # TAB 3: Form ST-1 (whole dollars except % rates)
+    ws_st1 = wb.create_sheet(title="Form ST-1")
+    header_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+
+    ws_st1.cell(1, 1, "Illinois Form ST-1 (Draft - Funded Only)").font = Font(bold=True, size=14)
+    ws_st1.cell(2, 1, "Filing Period (Prior Month)").font = bold
+    ws_st1.cell(2, 2, period_label)
+    ws_st1.cell(3, 1, "Period Start").font = bold
+    c_start = ws_st1.cell(3, 2, period_start)
+    c_start.number_format = "MM/DD/YYYY"
+    ws_st1.cell(3, 3, "Period End").font = bold
+    c_end = ws_st1.cell(3, 4, period_end)
+    c_end.number_format = "MM/DD/YYYY"
+
+    for col_i, title in enumerate(
+        ["Section", "Line", "Description", "Amount ($)", "Notes / Formula"], start=1
+    ):
+        c = ws_st1.cell(5, col_i, title)
+        c.font = bold
+        c.fill = header_fill
+
+    date_rng = f"'Cleaned'!${date_ltr}$2:${date_ltr}${max(last_row, 2)}"
+    total_rng = f"'Cleaned'!${total_ltr}$2:${total_ltr}${max(last_row, 2)}"
+    tax_rng = f"'Cleaned'!${tax_ltr}$2:${tax_ltr}${max(last_row, 2)}"
+
+    st1_rows = [
+        ("Step 2", "Line 1", "Total Amount (prior month)", f'=ROUND(SUMIFS({total_rng},{date_rng},">="&$B$3,{date_rng},"<="&$D$3),0)', "Sum of Total Amount for period"),
+        ("Step 2", "Line 2", "Tax Amount (prior month)", f'=ROUND(SUMIFS({tax_rng},{date_rng},">="&$B$3,{date_rng},"<="&$D$3),0)', "Sum of Tax Amount for period"),
+        ("Step 2", "Line 3", "Line 1 minus Line 2", "=ROUND(D6-D7,0)", ""),
+        ("Step 3", "Line 4a", "Same as Line 3", "=ROUND(D8,0)", ""),
+        ("Step 3", "Line 4b", "Same as Line 2", "=ROUND(D7,0)", ""),
+        ("Step 3", "Line 9", "Same as Line 4b", "=ROUND(D10,0)", ""),
+        ("Step 4", "Rate", "Discount Rate (editable)", discount_rate, "Editable rate"),
+        ("Step 4", "Line 10", "Line 9 × Discount Rate", "=ROUND(D11*D12,0)", "Editable rate in D12"),
+        ("Step 4", "Line 11", "Line 9 minus Line 10", "=ROUND(D11-D13,0)", ""),
+        ("Step 4", "Line 15", "Line 15 (manual input if any)", manual_st1["l15"], "Manual entry"),
+        ("Step 4", "Line 16", "Sum of Lines 11 and 15", "=ROUND(D14+D15,0)", ""),
+        ("Step 4", "Line 19", "Line 19 (manual input if any)", manual_st1["l19"], "Manual entry"),
+        ("Step 4", "Line 20", "Line 16 minus Line 19", "=ROUND(D16-D17,0)", ""),
+        ("Step 4", "Line 21", "Line 21 (manual input if any)", manual_st1["l21"], "Manual entry"),
+        ("Step 4", "Line 22", "Line 22 (manual input if any)", manual_st1["l22"], "Manual entry"),
+        ("Step 4", "Line 23", "Sum of Lines 20, 21, and 22", "=ROUND(D18+D19+D20,0)", ""),
+        ("Step 4", "Line 24", "Line 24 (manual input if any)", manual_st1["l24"], "Manual entry"),
+        ("Step 4", "Line 25", "Line 23 minus Line 24", "=ROUND(D21-D22,0)", ""),
+    ]
+
+    cur = 6
+    for section, line, desc, val, note in st1_rows:
+        ws_st1.cell(cur, 1, section)
+        ws_st1.cell(cur, 2, line)
+        ws_st1.cell(cur, 3, desc)
+        cell_val = ws_st1.cell(cur, 4, val)
+        cell_val.number_format = "0.00%" if line == "Rate" else "#,##0"
+        ws_st1.cell(cur, 5, note)
+        cur += 1
+
+    # Schedule A (starts at row 25)
+    cur += 1
+    ws_st1.cell(cur, 1, "Schedule A")
+    ws_st1.cell(cur, 2, "Line 1")
+    ws_st1.cell(cur, 3, "Same as Step 2 Line 2")
+    ws_st1.cell(cur, 4, "=ROUND(D7,0)").number_format = "#,##0"
+    cur += 1
+
+    for i in range(2, 17):
+        ws_st1.cell(cur, 1, "Schedule A")
+        ws_st1.cell(cur, 2, f"Line {i}")
+        ws_st1.cell(cur, 3, f"Deduction line {i} (manual input)")
+        ws_st1.cell(cur, 4, manual_st1.get(f"sa{i}", 0)).number_format = "#,##0"
+        cur += 1
+
+    ws_st1.cell(cur, 1, "Schedule A")
+    ws_st1.cell(cur, 2, "Line 17")
+    ws_st1.cell(cur, 3, "Sum of Schedule A Lines 1 through 16")
+    ws_st1.cell(cur, 4, "=ROUND(SUM(D25:D40),0)").number_format = "#,##0"
+    ws_st1.cell(cur, 4).font = bold
+    cur += 1
+
+    ws_st1.cell(cur, 1, "Schedule A")
+    ws_st1.cell(cur, 2, "Line 31")
+    ws_st1.cell(cur, 3, "Line 31 (manual input if any)")
+    ws_st1.cell(cur, 4, manual_st1["sa31"]).number_format = "#,##0"
+    cur += 1
+
+    ws_st1.cell(cur, 1, "Schedule A")
+    ws_st1.cell(cur, 2, "Line 32")
+    ws_st1.cell(cur, 3, "Line 17 plus Line 31")
+    ws_st1.cell(cur, 4, "=ROUND(D41+D42,0)").number_format = "#,##0"
+    ws_st1.cell(cur, 4).font = bold
+
+    for col_i, w in [(1, 14), (2, 10), (3, 38), (4, 15), (5, 30)]:
+        ws_st1.column_dimensions[get_column_letter(col_i)].width = w
+
+    if lock_sheets:
+        for ws in wb.worksheets:
+            ws.protection.sheet = True
+            ws.protection.enable()
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+# --- LOGIN ---
+def login():
+    st.title("🔑 Employee Login")
     u = st.text_input("Username")
     p = st.text_input("Password", type="password")
+
     if st.button("Login"):
-        try:
-            res = supabase.table("users").select("*").eq("username", u).eq("password", p).execute()
-            if res.data:
-                st.session_state.logged_in = True
-                st.session_state.username = u
-                st.session_state.role = res.data[0]['role']
-                st.rerun()
-            else:
-                st.error("Invalid credentials")
-        except Exception as e:
-            st.error(f"Login Error: {e}")
+        res = supabase.table("users").select("*").eq("username", u).eq("password", p).execute()
+        if res.data:
+            st.session_state.logged_in = True
+            st.session_state.username = u
+            st.session_state.role = res.data[0]["role"]
+            st.rerun()
+        else:
+            st.error("Invalid credentials")
+
+
+# --- ADMIN VIEW (unchanged Supabase schema) ---
+def admin_view():
+    st.header("📊 Admin Monthly Records")
+    res = supabase.table("logs").select("*").execute()
+    if res.data:
+        df = pd.DataFrame(res.data)
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+        df["Month"] = df["timestamp"].dt.to_period("M").astype(str)
+
+        summary = df.groupby("Month").agg(
+            {"id": "count", "total_sum": "sum"}
+        ).rename(columns={"id": "Files Processed", "total_sum": "Global Total"})
+
+        st.table(summary)
+        st.dataframe(df, use_container_width=True)
+    else:
+        st.info("No records found.")
+
+
+# --- GUIDED SALES TAX WORKFLOW ---
+def sales_tax_workflow():
+    st.title("🧾 Monthly Sales Tax Workflow (Illinois Form ST-1)")
+
+    # Default prior month filing period
+    today = date.today()
+    if today.month == 1:
+        def_year, def_month = today.year - 1, 12
+    else:
+        def_year, def_month = today.year, today.month - 1
+    last_day = calendar.monthrange(def_year, def_month)[1]
+
+    # STEP 1
+    st.subheader("Step 1: Download & Upload Files")
+    st.write("On the **3rd of every month**, download all transactions as of today from Intuit Merchant Center.")
+    st.link_button(
+        "Open Intuit Merchant Center Reporting ↗",
+        "https://merchantcenter.intuit.com/msc/portal/reporting",
+    )
+
+    col_u1, col_u2 = st.columns(2)
+    with col_u1:
+        tx_file = st.file_uploader(
+            "Upload Intuit Transactions File (CSV or XLSX)",
+            type=["csv", "xlsx"],
+            key="tx_uploader",
+        )
+    with col_u2:
+        oos_file = st.file_uploader(
+            "Upload 'Out of State' Lookup File (optional, CSV/XLSX/XLSM)",
+            type=["csv", "xlsx", "xlsm"],
+            key="oos_uploader",
+        )
+
+    if not tx_file:
+        st.info("Upload your Intuit transactions file above to unlock Steps 2–5.")
+        return
+
+    # Reset lock if a new file is uploaded
+    file_key = f"{tx_file.name}_{tx_file.size}"
+    if st.session_state.last_file_key != file_key:
+        st.session_state.last_file_key = file_key
+        st.session_state.is_locked = False
+
+    df_raw = read_uploaded_table(tx_file)
+    col_map = {c.strip().upper(): c for c in df_raw.columns}
+    date_col = col_map.get("DATE")
+    amt_col = col_map.get("AMOUNT")
+    fee_col = col_map.get("FEE")
+    status_col = col_map.get("STATUS")
+
+    if not (date_col and amt_col and status_col):
+        st.error("The uploaded file must contain 'Date', 'Amount', and 'Status' columns.")
+        return
+
+    # STEP 2: Settings & Filtering
+    st.divider()
+    st.subheader("Step 2: Filing Period, Tax Rate & Cleaning")
+    c1, c2, c3, c4 = st.columns(4)
+    period_start = c1.date_input("Filing Period Start", value=date(def_year, def_month, 1))
+    period_end = c2.date_input("Filing Period End", value=date(def_year, def_month, last_day))
+    tax_rate_pct = c3.number_input("Sales Tax Rate (%)", value=10.5, step=0.1, format="%.2f")
+    discount_rate_pct = c4.number_input("Discount Rate (%)", value=1.75, step=0.05, format="%.2f")
+    tax_rate = tax_rate_pct / 100.0
+    discount_rate = discount_rate_pct / 100.0
+    period_label = period_start.strftime("%Y-%m")
+
+    df_clean = df_raw[
+        df_raw[status_col].astype(str).str.strip().str.lower() == "funded"
+    ].copy()
+    df_clean[date_col] = pd.to_datetime(df_clean[date_col], errors="coerce").dt.date
+    df_clean[amt_col] = pd.to_numeric(
+        df_clean[amt_col].astype(str).str.replace(r"[$,]", "", regex=True),
+        errors="coerce",
+    ).fillna(0.0)
+    if fee_col:
+        df_clean[fee_col] = pd.to_numeric(
+            df_clean[fee_col].astype(str).str.replace(r"[$,]", "", regex=True),
+            errors="coerce",
+        ).fillna(0.0)
+
+    # Default Taxable Y"1"/N"0": 1 if Amount does NOT end in .00, 0 if it ends in .00
+    df_clean['Taxable Y"1"/N"0"'] = (
+        df_clean[amt_col].abs().mod(1).round(2) != 0
+    ).astype(int)
+
+    # Out of State matching
+    oos_notes = [""] * len(df_clean)
+    if oos_file:
+        df_oos = read_uploaded_table(oos_file)
+        oos_keys = set(build_oos_key(df_oos)) - {""}
+        clean_keys = build_oos_key(df_clean)
+        oos_notes = ["out of state" if k in oos_keys else "" for k in clean_keys]
+
+    df_clean["Notes (alteration / out of state / override)"] = oos_notes
+    st.caption(
+        f"Loaded **{len(df_raw)}** total rows → filtered to **{len(df_clean)}** `'funded'` rows."
+    )
+
+    # STEP 3 & 4: Review, Edit & Lock
+    st.divider()
+    st.subheader("Step 3 & 4: Compare, Add Notes & Lock Finalized Data")
+
+    if st.session_state.is_locked:
+        st.success("🔒 Data is locked and finalized. Click 'Unlock to Edit' below if you need changes.")
+    else:
+        st.info(
+            'Edit **Taxable Y"1"/N"0"** (1 or 0) or **Notes** (e.g., `alteration`, `out of state`) directly in the table below.'
+        )
+
+    edited_df = st.data_editor(
+        df_clean.reset_index(drop=True),
+        disabled=[
+            c
+            for c in df_clean.columns
+            if c not in ('Taxable Y"1"/N"0"', "Notes (alteration / out of state / override)")
+        ]
+        if not st.session_state.is_locked
+        else list(df_clean.columns),
+        use_container_width=True,
+        key="sales_tax_editor",
+    )
+
+    # Live calculations
+    is_tax = pd.to_numeric(edited_df['Taxable Y"1"/N"0"'], errors="coerce").fillna(0) == 1
+    edited_df["Nontaxable Amount"] = edited_df[amt_col].where(~is_tax, 0.0)
+    edited_df["Taxable Amount"] = (edited_df[amt_col] / (1 + tax_rate)).where(is_tax, 0.0)
+    edited_df["Tax Amount"] = (edited_df["Taxable Amount"] * tax_rate).where(is_tax, 0.0)
+    edited_df["Total Amount"] = edited_df["Taxable Amount"] + edited_df["Tax Amount"]
+
+    # Filter to selected filing period for comparison & ST-1
+    in_period = edited_df[
+        (edited_df[date_col] >= period_start) & (edited_df[date_col] <= period_end)
+    ]
+
+    w_sum, d_sum, grand_total = calc_legacy_sums({tx_file.name: df_clean})
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Prior-Month Total Amount", f"${in_period['Total Amount'].sum():,.2f}")
+    m2.metric("Prior-Month Taxable Amount", f"${in_period['Taxable Amount'].sum():,.2f}")
+    m3.metric("Prior-Month Tax Amount", f"${in_period['Tax Amount'].sum():,.2f}")
+
+    # Monthly Sales Tax Summary (all funded months in uploaded file)
+    st.markdown("#### Monthly Sales Tax Summary")
+    monthly_df = edited_df.copy()
+    monthly_df["Month"] = (
+        pd.to_datetime(monthly_df[date_col], errors="coerce").dt.to_period("M").astype(str)
+    )
+
+    monthly_summary = (
+        monthly_df.groupby("Month", as_index=False)
+        .agg(
+            **{
+                "Taxable Sales Before Tax (A)": ("Taxable Amount", "sum"),
+                "Tax Amount": ("Tax Amount", "sum"),
+                "Grand Total Sales (B)": (amt_col, "sum"),
+            }
+        )
+        .sort_values("Month")
+    )
+
+    monthly_summary["Ratio (A / B)"] = monthly_summary.apply(
+        lambda r: (r["Taxable Sales Before Tax (A)"] / r["Grand Total Sales (B)"])
+        if r["Grand Total Sales (B)"] != 0
+        else 0.0,
+        axis=1,
+    )
+
+    display_summary = monthly_summary.copy()
+    display_summary["Taxable Sales Before Tax (A)"] = display_summary[
+        "Taxable Sales Before Tax (A)"
+    ].map("${:,.2f}".format)
+    display_summary["Tax Amount"] = display_summary["Tax Amount"].map("${:,.2f}".format)
+    display_summary["Grand Total Sales (B)"] = display_summary["Grand Total Sales (B)"].map(
+        "${:,.2f}".format
+    )
+    display_summary["Ratio (A / B)"] = display_summary["Ratio (A / B)"].map("{:.2%}".format)
+
+    st.dataframe(display_summary, use_container_width=True, hide_index=True)
+
+    with st.expander("Compare with Legacy Whole/Decimal Sums (All Funded Rows)"):
+        lc1, lc2, lc3 = st.columns(3)
+        lc1.metric("Whole Sum", f"{w_sum:,.2f}")
+        lc2.metric("Decimal Sum", f"{d_sum:,.2f}")
+        lc3.metric("Grand Total", f"{grand_total:,.2f}")
+        if st.button("Save Results to Records (Supabase)", key="save_workflow_log"):
+            supabase.table("logs").insert(
+                {
+                    "username": st.session_state.username,
+                    "whole_sum": w_sum,
+                    "decimal_sum": d_sum,
+                    "total_sum": grand_total,
+                }
+            ).execute()
+            st.success("Record saved to Supabase database.")
+
+    col_l1, col_l2 = st.columns([1, 4])
+    if not st.session_state.is_locked:
+        if col_l1.button("🔒 Finalize & Lock", type="primary"):
+            st.session_state.is_locked = True
+            st.rerun()
+    else:
+        if col_l1.button("🔓 Unlock to Edit"):
+            st.session_state.is_locked = False
+            st.rerun()
+
+    # STEP 5: Draft Illinois Form ST-1 (whole dollars except %)
+    st.divider()
+    st.subheader(f"Step 5: Draft Illinois Form ST-1 ({period_label}) & Download")
+
+    line1 = round(in_period["Total Amount"].sum())
+    line2 = round(in_period["Tax Amount"].sum())
+    line3 = round(line1 - line2)
+    line4a = line3
+    line4b = line2
+    line9 = line4b
+    line10 = round(line9 * discount_rate)
+    line11 = round(line9 - line10)
+
+    with st.expander("Optional Manual ST-1 / Schedule A Inputs"):
+        mc1, mc2, mc3 = st.columns(3)
+        l15 = mc1.number_input("Line 15", value=0, step=1)
+        l19 = mc2.number_input("Line 19", value=0, step=1)
+        l21 = mc3.number_input("Line 21", value=0, step=1)
+        mc4, mc5, mc6 = st.columns(3)
+        l22 = mc4.number_input("Line 22", value=0, step=1)
+        l24 = mc5.number_input("Line 24", value=0, step=1)
+        sa31 = mc6.number_input("Schedule A Line 31", value=0, step=1)
+
+    line16 = round(line11 + l15)
+    line20 = round(line16 - l19)
+    line23 = round(line20 + l21 + l22)
+    line25 = round(line23 - l24)
+    sa1 = line2
+    sa17 = sa1
+    sa32 = round(sa17 + sa31)
+
+    st1_preview = pd.DataFrame(
+        [
+            ("Step 2", "Line 1", "Total Amount (prior month)", f"${line1:,}"),
+            ("Step 2", "Line 2", "Tax Amount (prior month)", f"${line2:,}"),
+            ("Step 2", "Line 3", "Line 1 minus Line 2", f"${line3:,}"),
+            ("Step 3", "Line 4a", "Same as Line 3", f"${line4a:,}"),
+            ("Step 3", "Line 4b", "Same as Line 2", f"${line4b:,}"),
+            ("Step 3", "Line 9", "Same as Line 4b", f"${line9:,}"),
+            ("Step 4", "Rate", "Discount Rate", f"{discount_rate_pct:.2f}%"),
+            ("Step 4", "Line 10", "Line 9 × Discount Rate", f"${line10:,}"),
+            ("Step 4", "Line 11", "Line 9 minus Line 10", f"${line11:,}"),
+            ("Step 4", "Line 16", "Sum of Lines 11 and 15", f"${line16:,}"),
+            ("Step 4", "Line 20", "Line 16 minus Line 19", f"${line20:,}"),
+            ("Step 4", "Line 23", "Sum of Lines 20, 21, and 22", f"${line23:,}"),
+            ("Step 4", "Line 25", "Line 23 minus Line 24", f"${line25:,}"),
+            ("Schedule A", "Line 1", "Same as Step 2 Line 2", f"${sa1:,}"),
+            ("Schedule A", "Line 17", "Sum of Schedule A Lines 1–16", f"${sa17:,}"),
+            ("Schedule A", "Line 32", "Line 17 plus Line 31", f"${sa32:,}"),
+        ],
+        columns=["Section", "Line", "Description", "Amount"],
+    )
+    st.table(st1_preview)
+
+    manual_st1 = {
+        "l15": l15,
+        "l19": l19,
+        "l21": l21,
+        "l22": l22,
+        "l24": l24,
+        "sa31": sa31,
+    }
+    excel_bytes = build_excel_bytes(
+        df_raw=df_raw,
+        df_edited=edited_df,
+        tax_rate=tax_rate,
+        discount_rate=discount_rate,
+        period_start=period_start,
+        period_end=period_end,
+        period_label=period_label,
+        manual_st1=manual_st1,
+        lock_sheets=st.session_state.is_locked,
+    )
+
+    st.download_button(
+        label=f"⬇️ Download 3-Tab Excel Workbook ({period_label})",
+        data=excel_bytes,
+        file_name=f"SalesTax_{period_label}_{'FINAL' if st.session_state.is_locked else 'Draft'}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+    )
+
+
+# --- MAIN APP ---
+if not st.session_state.logged_in:
+    login()
 else:
+    st.sidebar.title(f"Welcome, {st.session_state.username}")
     if st.sidebar.button("Logout"):
         st.session_state.logged_in = False
         st.rerun()
 
-    tab1, tab2 = st.tabs(["📤 Upload & Process", "📊 Admin Records & Monthly Filing"])
+    if st.session_state.role == "admin":
+        tab_st, tab_calc, tab_admin = st.tabs(
+            ["Sales Tax Workflow", "Excel Processor (Original)", "Admin Dashboard"]
+        )
+    else:
+        tab_st, tab_calc = st.tabs(
+            ["Sales Tax Workflow", "Excel Processor (Original)"]
+        )
+        tab_admin = None
 
-    # --- TAB 1: UPLOAD & PROCESS ---
-    with tab1:
-        st.header("📤 Process Sales Data")
-        uploaded_file = st.file_uploader("Upload Excel or CSV", type=["xlsx", "csv"])
+    with tab_st:
+        sales_tax_workflow()
+
+    with tab_calc:
+        st.title("📤 Excel Processor")
+        uploaded_file = st.file_uploader("Choose an Excel file", type="xlsx", key="legacy_uploader")
 
         if uploaded_file:
-            try:
-                df = pd.read_csv(uploaded_file, sep=None, engine='python') if uploaded_file.name.endswith('.csv') else pd.read_excel(uploaded_file)
-                df.columns = [str(c).strip() for c in df.columns] 
-                
-                for col in ['Amount', 'Fee']:
-                    if col in df.columns:
-                        df[col] = df[col].astype(str).str.strip().str.replace(r'\((.*)\)', r'-\1', regex=True)
-                        df[col] = (df[col].str.replace(r'[\$,\s]', '', regex=True).replace(['nan', 'None', '', '-'], '0').astype(float))
+            df_dict = pd.read_excel(uploaded_file, sheet_name=None)
+            w_sum, d_sum, total = calc_legacy_sums(df_dict)
 
-                main_df = df[(df['Status'].astype(str).str.lower().isin(['funded', 'voided'])) & (df['Type'].astype(str).str.lower() == 'sale')].copy()
+            st.success("Processing Complete!")
+            col1, col2, col3 = st.columns(3)
+            col1.metric("Whole Sum", f"{w_sum:,.2f}")
+            col2.metric("Decimal Sum", f"{d_sum:,.2f}")
+            col3.metric("Grand Total", f"{total:,.2f}")
 
-                if not main_df.empty:
-                    main_df['Date'] = pd.to_datetime(main_df['Date'])
-                    main_df['Amount'] = main_df.apply(lambda x: x['Amount'] * -1 if str(x['Status']).lower() == 'voided' else x['Amount'], axis=1)
-                    main_df['is_taxable'] = main_df['Amount'].abs().apply(lambda x: (x % 1 != 0))
-                    main_df['Category'] = main_df['is_taxable'].map({True: "Taxable", False: "Nontaxable"})
-                    
-                    st.subheader("🔍 Itemized Upload Preview")
-                    st.dataframe(main_df[['Date', 'Trans ID', 'Cardholder Name', 'Amount', 'Category']].style.format({'Amount': "${:,.2f}"}), use_container_width=True)
+            if st.button("Save Results to Records", key="save_legacy_log"):
+                supabase.table("logs").insert(
+                    {
+                        "username": st.session_state.username,
+                        "whole_sum": w_sum,
+                        "decimal_sum": d_sum,
+                        "total_sum": total,
+                    }
+                ).execute()
+                st.info("Record saved to database.")
 
-                    if st.button("🚀 Sync to Database"):
-                        existing_res = supabase.table("logs").select("trans_id, is_taxable, is_filed, date_filed").execute()
-                        db_registry = {item['trans_id']: item for item in existing_res.data}
-
-                        rows = []
-                        for _, r in main_df.iterrows():
-                            tid = str(r.get("Trans ID"))
-                            if tid in db_registry:
-                                final_is_taxable = db_registry[tid]['is_taxable']
-                                final_is_filed = db_registry[tid]['is_filed']
-                                final_date_filed = db_registry[tid]['date_filed']
-                            else:
-                                final_is_taxable = bool(r["is_taxable"])
-                                final_is_filed = False
-                                final_date_filed = None
-
-                            rows.append({
-                                "trans_id": tid, "username": st.session_state.username, "date_field": r["Date"].strftime('%Y-%m-%d'),
-                                "cardholder_name": str(r.get("Cardholder Name", "N/A")), "type": str(r["Type"]), "status": str(r["Status"]),
-                                "amount": float(r["Amount"]), "fee": float(r.get("Fee", 0)), "is_taxable": final_is_taxable,
-                                "is_filed": final_is_filed, "date_filed": final_date_filed
-                            })
-                        supabase.table("logs").upsert(rows, on_conflict="trans_id").execute()
-                        st.success("Database updated!")
-            except Exception as e:
-                st.error(f"Error: {e}")
-
-    # --- TAB 2: ADMIN RECORDS & FILING ---
-    with tab2:
-        try:
-            res = supabase.table("logs").select("*").order("date_field", desc=True).execute()
-            if res.data:
-                all_df = pd.DataFrame(res.data)
-                for col in ['is_filed', 'date_filed']:
-                    if col not in all_df.columns: all_df[col] = None
-                
-                all_df['date_field'] = pd.to_datetime(all_df['date_field'])
-                all_df['Month'] = all_df['date_field'].dt.to_period('M').astype(str)
-
-                # --- UPDATED CALCULATIONS ---
-                all_df['Taxable Sales Before Tax (A)'] = all_df.apply(lambda x: x['amount'] / (1 + tax_rate) if x['is_taxable'] else 0, axis=1)
-                all_df['Nontaxable Sales'] = all_df.apply(lambda x: x['amount'] if not x['is_taxable'] else 0, axis=1)
-                all_df['Total Tax (C)'] = all_df['Taxable Sales Before Tax (A)'] * tax_rate
-                
-                # 1. UPDATED MONTHLY SUMMARY
-                st.header("📅 Monthly Sales Tax Summary")
-                summary = all_df.groupby('Month').agg({
-                    'Taxable Sales Before Tax (A)': 'sum', 
-                    'Nontaxable Sales': 'sum', 
-                    'Total Tax (C)': 'sum'
-                })
-                summary['Grand Total Sales (B)'] = summary['Taxable Sales Before Tax (A)'] + summary['Nontaxable Sales']
-                summary['A + C'] = summary['Taxable Sales Before Tax (A)'] + summary['Total Tax (C)']
-                summary['B + C'] = summary['Grand Total Sales (B)'] + summary['Total Tax (C)']
-                
-                # Reorder columns to user request
-                col_order = ['Taxable Sales Before Tax (A)', 'Nontaxable Sales', 'Grand Total Sales (B)', 'Total Tax (C)', 'A + C', 'B + C']
-                st.dataframe(summary[col_order].style.format("${:,.2f}"), use_container_width=True)
-
-                # 2. FILING TRACKER
-                st.divider()
-                st.subheader("📝 Filing Tracker")
-                filing_summary = all_df.groupby('Month').agg({'is_filed': 'max', 'date_filed': 'max'}).reset_index()
-
-                for _, f_row in filing_summary.iterrows():
-                    m = f_row['Month']
-                    is_f = bool(f_row['is_filed'])
-                    raw_date = f_row['date_filed']
-                    if isinstance(raw_date, str) and raw_date not in ['None', 'nan', '']:
-                        try: current_d = datetime.strptime(raw_date, '%Y-%m-%d').date()
-                        except: current_d = datetime.now().date()
-                    else: current_d = datetime.now().date()
-                    
-                    c1, c2, c3, c4, c5 = st.columns([1, 1, 1.5, 1, 1])
-                    c1.write(f"**{m}**")
-                    c2.write("✅ Filed" if is_f else "❌ Not Filed")
-                    selected_date = c3.date_input("Filing Date", value=current_d, key=f"date_{m}", label_visibility="collapsed")
-                    
-                    if not is_f:
-                        if c4.button(f"Mark Filed", key=f"f_{m}"):
-                            supabase.table("logs").update({"is_filed": True, "date_filed": selected_date.strftime('%Y-%m-%d')}).filter("date_field", "gte", f"{m}-01").filter("date_field", "lte", get_last_day(m)).execute()
-                            st.rerun()
-                    else:
-                        if c4.button(f"Update Date", key=f"up_{m}"):
-                            supabase.table("logs").update({"date_filed": selected_date.strftime('%Y-%m-%d')}).filter("date_field", "gte", f"{m}-01").filter("date_field", "lte", get_last_day(m)).execute()
-                            st.success(f"Date updated!")
-                            st.rerun()
-                        if c5.button(f"Unmark", key=f"u_{m}"):
-                            supabase.table("logs").update({"is_filed": False, "date_filed": None}).filter("date_field", "gte", f"{m}-01").filter("date_field", "lte", get_last_day(m)).execute()
-                            st.rerun()
-
-                # 3. BULK DELETE SECTION
-                st.divider()
-                st.subheader("🗑️ Bulk Delete Records")
-                with st.expander("⚠️ Danger Zone - Delete by Month"):
-                    del_month = st.selectbox("Select Month to Wipe", summary.index, key="del_box")
-                    # Count records for warning
-                    count_to_del = len(all_df[all_df['Month'] == del_month])
-                    st.warning(f"This will delete all {count_to_del} records for {del_month}. This cannot be undone.")
-                    if st.button(f"Confirm Delete All {del_month} Records"):
-                        supabase.table("logs").delete().filter("date_field", "gte", f"{del_month}-01").filter("date_field", "lte", get_last_day(del_month)).execute()
-                        st.success(f"Deleted records for {del_month}")
-                        st.rerun()
-
-                # 4. ITEMIZATION & OVERRIDE
-                st.divider()
-                st.subheader("📋 Itemized Sales & Override")
-                s_query = st.text_input("Search Cardholder / ID")
-                audit_df = all_df.copy()
-                if s_query:
-                    audit_df = audit_df[(audit_df['cardholder_name'].str.contains(s_query, case=False)) | (audit_df['trans_id'].str.contains(s_query))]
-                
-                audit_df['Category'] = audit_df['is_taxable'].map({True: "Taxable", False: "Nontaxable"})
-                st.dataframe(audit_df[['date_field', 'trans_id', 'cardholder_name', 'amount', 'Category', 'Total Tax (C)', 'is_filed', 'date_filed']].style.format({'amount': "${:,.2f}", 'Total Tax (C)': "${:,.2f}"}), use_container_width=True, hide_index=True)
-
-                with st.expander("🛠️ Manual Tax Classification Override"):
-                    target_id = st.selectbox("Select ID to Flip Status", audit_df['trans_id'].unique())
-                    if st.button("Flip Taxable/Nontaxable Status"):
-                        curr_is_taxable = audit_df[audit_df['trans_id'] == target_id]['is_taxable'].iloc[0]
-                        supabase.table("logs").update({"is_taxable": not curr_is_taxable}).eq("trans_id", target_id).execute()
-                        st.rerun()
-            else:
-                st.info("No records found.")
-        except Exception as e:
-            st.error(f"Error: {e}")
+    if tab_admin:
+        with tab_admin:
+            admin_view()
