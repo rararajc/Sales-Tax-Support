@@ -23,28 +23,95 @@ if "logged_in" not in st.session_state:
     st.session_state.role = ""
 if "is_locked" not in st.session_state:
     st.session_state.is_locked = False
-if "last_file_key" not in st.session_state:
-    st.session_state.last_file_key = None
 
 
 # --- HELPERS ---
-def build_oos_key(df: pd.DataFrame) -> pd.Series:
-    cmap = {c.strip().upper(): c for c in df.columns}
-    name_c = cmap.get("CARDHOLDER NAME")
-    card_c = cmap.get("CARD")
-    no_c = cmap.get("CARD NO")
-    if not (name_c and card_c and no_c):
-        return pd.Series([""] * len(df), index=df.index)
-    parts = [
-        df[c]
-        .fillna("")
+def _find_col(cmap: dict, candidates: tuple[str, ...]) -> str | None:
+    for cand in candidates:
+        if cand in cmap:
+            return cmap[cand]
+    return None
+
+
+def _norm_val(series: pd.Series) -> pd.Series:
+    return (
+        series.fillna("")
         .astype(str)
         .str.strip()
         .str.replace(r"\.0$", "", regex=True)
+        .str.replace(r"[\s\-\*]+", "", regex=True)
         .str.upper()
-        for c in (name_c, card_c, no_c)
-    ]
-    return parts[0] + "|" + parts[1] + "|" + parts[2]
+    )
+
+
+def build_oos_key(df: pd.DataFrame) -> tuple[pd.Series, list[str]]:
+    """Returns (key_series, missing_columns_list)."""
+    cmap = {c.strip().upper(): c for c in df.columns}
+    name_c = _find_col(cmap, ("CARDHOLDER NAME", "CARDHOLDER", "CUSTOMER NAME", "NAME"))
+    card_c = _find_col(cmap, ("CARD", "CARD TYPE", "BRAND", "PAYMENT METHOD"))
+    no_c = _find_col(cmap, ("CARD NO", "CARD NO.", "CARD NUMBER", "ACCOUNT", "LAST 4", "LAST4"))
+
+    missing = []
+    if not name_c:
+        missing.append("Cardholder Name")
+    if not card_c:
+        missing.append("Card")
+    if not no_c:
+        missing.append("Card No")
+
+    if missing:
+        return pd.Series([""] * len(df), index=df.index), missing
+
+    key = _norm_val(df[name_c]) + "|" + _norm_val(df[card_c]) + "|" + _norm_val(df[no_c])
+    return key, []
+
+
+def build_tx_key(df: pd.DataFrame, date_col: str, amt_col: str) -> pd.Series:
+    """Stable key to recognize previously finalized/locked rows in future uploads."""
+    oos_key, _ = build_oos_key(df)
+    d_part = pd.to_datetime(df[date_col], errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
+    a_part = pd.to_numeric(df[amt_col], errors="coerce").fillna(0.0).map(lambda x: f"{x:.2f}")
+    return d_part + "|" + a_part + "|" + oos_key
+
+
+def load_finalized_map() -> tuple[dict, set]:
+    """Loads saved overrides and locked periods from Supabase."""
+    try:
+        res = supabase.table("finalized_transactions").select("*").execute()
+        rows = res.data or []
+        tx_map = {r["tx_key"]: r for r in rows}
+        locked_periods = {r["period"] for r in rows if r.get("period")}
+        return tx_map, locked_periods
+    except Exception:
+        return {}, set()
+
+
+def save_finalized_period(
+    df_period: pd.DataFrame,
+    period_label: str,
+    date_col: str,
+    amt_col: str,
+    username: str,
+) -> None:
+    records = []
+    for _, row in df_period.iterrows():
+        records.append(
+            {
+                "tx_key": str(row["_tx_key"]),
+                "period": period_label,
+                "tx_date": str(row[date_col]),
+                "amount": float(row[amt_col]),
+                "taxable_flag": int(row['Taxable Y"1"/N"0"']),
+                "notes": str(row["Notes (alteration / out of state / override)"] or ""),
+                "locked_by": username,
+            }
+        )
+    if records:
+        supabase.table("finalized_transactions").upsert(records, on_conflict="tx_key").execute()
+
+
+def delete_finalized_period(period_label: str) -> None:
+    supabase.table("finalized_transactions").delete().eq("period", period_label).execute()
 
 
 def read_uploaded_table(uploaded_file) -> pd.DataFrame:
@@ -297,34 +364,45 @@ def login():
             st.error("Invalid credentials")
 
 
-# --- ADMIN VIEW (unchanged Supabase schema) ---
+# --- ADMIN VIEW (matched to your Supabase 'logs' columns) ---
 def admin_view():
     st.header("📊 Admin Monthly Records")
     res = supabase.table("logs").select("*").execute()
-    if res.data:
-        df = pd.DataFrame(res.data)
-        if "timestamp" in df.columns:
-            df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-            df["Month"] = df["timestamp"].dt.to_period("M").astype(str)
-        elif "created_at" in df.columns:
-            df["created_at"] = pd.to_datetime(df["created_at"], errors="coerce")
-            df["Month"] = df["created_at"].dt.to_period("M").astype(str)
-        else:
-            df["Month"] = "Unknown"
-
-        if "total_sum" in df.columns:
-            summary = df.groupby("Month").agg(
-                Files_Processed=("Month", "size"),
-                Global_Total=("total_sum", "sum"),
-            ).rename(columns={"Files_Processed": "Files Processed", "Global_Total": "Global Total"})
-        else:
-            summary = df.groupby("Month").size().to_frame("Files Processed")
-            st.warning(f"Column 'total_sum' not found. Available columns: {list(df.columns)}")
-
-        st.table(summary)
-        st.dataframe(df, use_container_width=True)
-    else:
+    if not res.data:
         st.info("No records found.")
+        return
+
+    df = pd.DataFrame(res.data)
+    date_source = "date_field" if "date_field" in df.columns else "timestamp"
+    df[date_source] = pd.to_datetime(df[date_source], errors="coerce")
+    df["Month"] = df[date_source].dt.to_period("M").astype(str)
+
+    # Ensure numeric columns are clean
+    df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
+    df["fee"] = pd.to_numeric(df["fee"], errors="coerce").fillna(0.0)
+
+    summary = (
+        df.groupby("Month", as_index=False)
+        .agg(
+            Transactions=("id", "count"),
+            Total_Amount=("amount", "sum"),
+            Total_Fees=("fee", "sum"),
+            Taxable_Count=("is_taxable", lambda s: s.astype(bool).sum()),
+            Filed_Count=("is_filed", lambda s: s.astype(bool).sum()),
+        )
+        .sort_values("Month")
+        .rename(
+            columns={
+                "Total_Amount": "Total Amount ($)",
+                "Total_Fees": "Total Fees ($)",
+                "Taxable_Count": "Taxable Rows",
+                "Filed_Count": "Filed Rows",
+            }
+        )
+    )
+
+    st.table(summary)
+    st.dataframe(df, use_container_width=True)
 
 
 # --- GUIDED SALES TAX WORKFLOW ---
@@ -365,12 +443,6 @@ def sales_tax_workflow():
         st.info("Upload your Intuit transactions file above to unlock Steps 2–5.")
         return
 
-    # Reset lock if a new file is uploaded
-    file_key = f"{tx_file.name}_{tx_file.size}"
-    if st.session_state.last_file_key != file_key:
-        st.session_state.last_file_key = file_key
-        st.session_state.is_locked = False
-
     df_raw = read_uploaded_table(tx_file)
     col_map = {c.strip().upper(): c for c in df_raw.columns}
     date_col = col_map.get("DATE")
@@ -408,69 +480,126 @@ def sales_tax_workflow():
             errors="coerce",
         ).fillna(0.0)
 
+    # Build stable row key for lock persistence
+    df_clean["_tx_key"] = build_tx_key(df_clean, date_col, amt_col)
+
     # Default Taxable Y"1"/N"0": 1 if Amount does NOT end in .00, 0 if it ends in .00
     df_clean['Taxable Y"1"/N"0"'] = (
         df_clean[amt_col].abs().mod(1).round(2) != 0
     ).astype(int)
 
-    # Out of State matching
+    # Out of State matching (with clear diagnostics)
     oos_notes = [""] * len(df_clean)
     if oos_file:
         df_oos = read_uploaded_table(oos_file)
-        oos_keys = set(build_oos_key(df_oos)) - {""}
-        clean_keys = build_oos_key(df_clean)
-        oos_notes = ["out of state" if k in oos_keys else "" for k in clean_keys]
+        oos_key_series, oos_missing = build_oos_key(df_oos)
+        clean_key_series, clean_missing = build_oos_key(df_clean)
+
+        if oos_missing or clean_missing:
+            st.warning(
+                f"Out of State match skipped — missing columns: "
+                f"Out of State file missing **{oos_missing}**, "
+                f"Transactions file missing **{clean_missing}**. "
+                f"(Out of State headers found: {list(df_oos.columns)})"
+            )
+        else:
+            oos_keys = set(oos_key_series) - {"", "||"}
+            oos_notes = ["out of state" if k in oos_keys else "" for k in clean_key_series]
+            matched_cnt = sum(1 for n in oos_notes if n == "out of state")
+            st.success(
+                f"Out of State file loaded: **{len(oos_keys)}** unique keys → "
+                f"matched **{matched_cnt}** funded row(s)."
+            )
 
     df_clean["Notes (alteration / out of state / override)"] = oos_notes
+
+    # Load previously finalized/locked overrides from Supabase
+    saved_map, locked_periods = load_finalized_map()
+    restored_cnt = 0
+    for idx, row in df_clean.iterrows():
+        saved = saved_map.get(row["_tx_key"])
+        if saved:
+            df_clean.at[idx, 'Taxable Y"1"/N"0"'] = int(saved["taxable_flag"])
+            df_clean.at[idx, "Notes (alteration / out of state / override)"] = saved.get("notes") or ""
+            restored_cnt += 1
+
+    period_is_locked = period_label in locked_periods
+    st.session_state.is_locked = period_is_locked
+
+    if restored_cnt:
+        st.info(
+            f"🔒 Restored **{restored_cnt}** previously finalized/locked row(s) from Supabase. "
+            f"Locked months: **{', '.join(sorted(locked_periods))}**"
+        )
+
     st.caption(
         f"Loaded **{len(df_raw)}** total rows → filtered to **{len(df_clean)}** `'funded'` rows."
     )
 
-    # STEP 3 & 4: Review, Edit & Lock
+    # STEP 3 & 4: Review, Filter by Period, Edit & Lock
     st.divider()
     st.subheader("Step 3 & 4: Compare, Add Notes & Lock Finalized Data")
 
-    if st.session_state.is_locked:
-        st.success("🔒 Data is locked and finalized. Click 'Unlock to Edit' below if you need changes.")
+    only_selected_period = st.toggle(
+        f"Show only selected period ({period_start.strftime('%m/%d/%Y')} – {period_end.strftime('%m/%d/%Y')})",
+        value=True,
+    )
+
+    period_mask = (df_clean[date_col] >= period_start) & (df_clean[date_col] <= period_end)
+    df_to_edit = df_clean[period_mask].copy() if only_selected_period else df_clean.copy()
+    display_cols = [c for c in df_to_edit.columns if c != "_tx_key"]
+
+    if period_is_locked:
+        st.success(f"🔒 Period **{period_label}** is finalized and locked in Supabase.")
     else:
         st.info(
             'Edit **Taxable Y"1"/N"0"** (1 or 0) or **Notes** (e.g., `alteration`, `out of state`) directly in the table below.'
         )
 
-    edited_df = st.data_editor(
-        df_clean.reset_index(drop=True),
+    edited_view = st.data_editor(
+        df_to_edit[display_cols].reset_index(drop=True),
         disabled=[
             c
-            for c in df_clean.columns
+            for c in display_cols
             if c not in ('Taxable Y"1"/N"0"', "Notes (alteration / out of state / override)")
         ]
-        if not st.session_state.is_locked
-        else list(df_clean.columns),
+        if not period_is_locked
+        else display_cols,
         use_container_width=True,
-        key="sales_tax_editor",
+        key=f"sales_tax_editor_{period_label}_{only_selected_period}",
     )
 
-    # Live calculations
-    is_tax = pd.to_numeric(edited_df['Taxable Y"1"/N"0"'], errors="coerce").fillna(0) == 1
-    edited_df["Nontaxable Amount"] = edited_df[amt_col].where(~is_tax, 0.0)
-    edited_df["Taxable Amount"] = (edited_df[amt_col] / (1 + tax_rate)).where(is_tax, 0.0)
-    edited_df["Tax Amount"] = (edited_df["Taxable Amount"] * tax_rate).where(is_tax, 0.0)
-    edited_df["Total Amount"] = edited_df["Taxable Amount"] + edited_df["Tax Amount"]
+    # Merge edits back into full df_clean (preserving all locked prior months untouched)
+    edited_full = df_clean.copy()
+    target_indices = df_to_edit.index.tolist()
+    for pos, orig_idx in enumerate(target_indices):
+        row_key = edited_full.at[orig_idx, "_tx_key"]
+        if row_key not in saved_map:  # Never overwrite already-locked Supabase rows
+            edited_full.at[orig_idx, 'Taxable Y"1"/N"0"'] = edited_view.at[pos, 'Taxable Y"1"/N"0"']
+            edited_full.at[orig_idx, "Notes (alteration / out of state / override)"] = edited_view.at[
+                pos, "Notes (alteration / out of state / override)"
+            ]
 
-    # Filter to selected filing period for comparison & ST-1
-    in_period = edited_df[
-        (edited_df[date_col] >= period_start) & (edited_df[date_col] <= period_end)
+    # Live calculations on all funded rows
+    is_tax = pd.to_numeric(edited_full['Taxable Y"1"/N"0"'], errors="coerce").fillna(0) == 1
+    edited_full["Nontaxable Amount"] = edited_full[amt_col].where(~is_tax, 0.0)
+    edited_full["Taxable Amount"] = (edited_full[amt_col] / (1 + tax_rate)).where(is_tax, 0.0)
+    edited_full["Tax Amount"] = (edited_full["Taxable Amount"] * tax_rate).where(is_tax, 0.0)
+    edited_full["Total Amount"] = edited_full["Taxable Amount"] + edited_full["Tax Amount"]
+
+    in_period = edited_full[
+        (edited_full[date_col] >= period_start) & (edited_full[date_col] <= period_end)
     ]
 
-    w_sum, d_sum, grand_total = calc_legacy_sums({tx_file.name: df_clean})
+    w_sum, d_sum, grand_total = calc_legacy_sums({tx_file.name: df_clean[display_cols]})
     m1, m2, m3 = st.columns(3)
     m1.metric("Prior-Month Total Amount", f"${in_period['Total Amount'].sum():,.2f}")
     m2.metric("Prior-Month Taxable Amount", f"${in_period['Taxable Amount'].sum():,.2f}")
     m3.metric("Prior-Month Tax Amount", f"${in_period['Tax Amount'].sum():,.2f}")
 
-    # Monthly Sales Tax Summary (all funded months in uploaded file)
+    # Monthly Sales Tax Summary
     st.markdown("#### Monthly Sales Tax Summary")
-    monthly_df = edited_df.copy()
+    monthly_df = edited_full.copy()
     monthly_df["Month"] = (
         pd.to_datetime(monthly_df[date_col], errors="coerce").dt.to_period("M").astype(str)
     )
@@ -495,13 +624,9 @@ def sales_tax_workflow():
     )
 
     display_summary = monthly_summary.copy()
-    display_summary["Taxable Sales Before Tax (A)"] = display_summary[
-        "Taxable Sales Before Tax (A)"
-    ].map("${:,.2f}".format)
+    display_summary["Taxable Sales Before Tax (A)"] = display_summary["Taxable Sales Before Tax (A)"].map("${:,.2f}".format)
     display_summary["Tax Amount"] = display_summary["Tax Amount"].map("${:,.2f}".format)
-    display_summary["Grand Total Sales (B)"] = display_summary["Grand Total Sales (B)"].map(
-        "${:,.2f}".format
-    )
+    display_summary["Grand Total Sales (B)"] = display_summary["Grand Total Sales (B)"].map("${:,.2f}".format)
     display_summary["Ratio (A / B)"] = display_summary["Ratio (A / B)"].map("{:.2%}".format)
 
     st.dataframe(display_summary, use_container_width=True, hide_index=True)
@@ -511,24 +636,16 @@ def sales_tax_workflow():
         lc1.metric("Whole Sum", f"{w_sum:,.2f}")
         lc2.metric("Decimal Sum", f"{d_sum:,.2f}")
         lc3.metric("Grand Total", f"{grand_total:,.2f}")
-        if st.button("Save Results to Records (Supabase)", key="save_workflow_log"):
-            supabase.table("logs").insert(
-                {
-                    "username": st.session_state.username,
-                    "whole_sum": w_sum,
-                    "decimal_sum": d_sum,
-                    "total_sum": grand_total,
-                }
-            ).execute()
-            st.success("Record saved to Supabase database.")
 
-    col_l1, col_l2 = st.columns([1, 4])
-    if not st.session_state.is_locked:
-        if col_l1.button("🔒 Finalize & Lock", type="primary"):
+    col_l1, col_l2 = st.columns([2, 4])
+    if not period_is_locked:
+        if col_l1.button(f"🔒 Finalize & Lock {period_label}", type="primary"):
+            save_finalized_period(in_period, period_label, date_col, amt_col, st.session_state.username)
             st.session_state.is_locked = True
             st.rerun()
     else:
-        if col_l1.button("🔓 Unlock to Edit"):
+        if st.session_state.role == "admin" and col_l1.button(f"🔓 Unlock {period_label} (Admin)"):
+            delete_finalized_period(period_label)
             st.session_state.is_locked = False
             st.rerun()
 
@@ -594,22 +711,23 @@ def sales_tax_workflow():
         "l24": l24,
         "sa31": sa31,
     }
+    export_df = edited_full.drop(columns=["_tx_key"], errors="ignore")
     excel_bytes = build_excel_bytes(
         df_raw=df_raw,
-        df_edited=edited_df,
+        df_edited=export_df,
         tax_rate=tax_rate,
         discount_rate=discount_rate,
         period_start=period_start,
         period_end=period_end,
         period_label=period_label,
         manual_st1=manual_st1,
-        lock_sheets=st.session_state.is_locked,
+        lock_sheets=period_is_locked,
     )
 
     st.download_button(
         label=f"⬇️ Download 3-Tab Excel Workbook ({period_label})",
         data=excel_bytes,
-        file_name=f"SalesTax_{period_label}_{'FINAL' if st.session_state.is_locked else 'Draft'}.xlsx",
+        file_name=f"SalesTax_{period_label}_{'FINAL' if period_is_locked else 'Draft'}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
@@ -650,17 +768,6 @@ else:
             col1.metric("Whole Sum", f"{w_sum:,.2f}")
             col2.metric("Decimal Sum", f"{d_sum:,.2f}")
             col3.metric("Grand Total", f"{total:,.2f}")
-
-            if st.button("Save Results to Records", key="save_legacy_log"):
-                supabase.table("logs").insert(
-                    {
-                        "username": st.session_state.username,
-                        "whole_sum": w_sum,
-                        "decimal_sum": d_sum,
-                        "total_sum": total,
-                    }
-                ).execute()
-                st.info("Record saved to database.")
 
     if tab_admin:
         with tab_admin:
