@@ -9,6 +9,12 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.dataframe import dataframe_to_rows
 from supabase import Client, create_client
 
+st.set_page_config(
+    page_title="JY Sales Tax",
+    page_icon="app_icon.png",
+    layout="centered",
+)
+
 # --- SETUP ---
 URL = st.secrets["SUPABASE_URL"]
 KEY = st.secrets["SUPABASE_KEY"]
